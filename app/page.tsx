@@ -140,7 +140,8 @@ async function sendPrompt(text = prompt) {
       ? `${text}\n\n[Ek dosya: ${attachment.name}]\n${attachment.content}`
       : text
 
-    const history = messages.map((m) => ({
+    const history = messages.map((m, index) => ({
+      id: `history-${index}`,
       role: m.role,
       parts: [{ type: 'text', text: m.text }],
     }))
@@ -162,7 +163,7 @@ async function sendPrompt(text = prompt) {
         body: JSON.stringify({
           messages: [
             ...history,
-            { role: 'user', parts: [{ type: 'text', text: fullText }] },
+            { id: crypto.randomUUID(), role: 'user', parts: [{ type: 'text', text: fullText }] },
           ],
         }),
       })
@@ -172,37 +173,41 @@ async function sendPrompt(text = prompt) {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let assistantText = ''
+      let pendingLine = ''
 
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
+      const applyTextLine = (line: string) => {
+        if (!line.startsWith('0:')) return
 
-        const chunk = decoder.decode(value, { stream: true })
+        try {
+          const delta = JSON.parse(line.slice(2))
+          if (typeof delta !== 'string') return
 
-        for (const line of chunk.split('\n')) {
-          if (line.startsWith('0:')) {
-            try {
-              const delta = JSON.parse(line.slice(2))
-              if (typeof delta === 'string') {
-                assistantText += delta
-                setMessages((c) => {
-                  const copy = [...c]
-                  const last = copy.length - 1
-                  copy[last] = {
-                    role: 'assistant',
-                    text: assistantText,
-                    model: selected.name,
-                  }
-                  return copy
-                })
-              }
-            } catch {
-              // parse hatası, atla
+          assistantText += delta
+          setMessages((c) => {
+            const copy = [...c]
+            const last = copy.length - 1
+            copy[last] = {
+              role: 'assistant',
+              text: assistantText,
+              model: selected.name,
             }
-          }
+            return copy
+          })
+        } catch {
+          // parse hatası, atla
         }
       }
 
+      while (true) {
+        const { value, done } = await reader.read()
+        pendingLine += decoder.decode(value, { stream: !done })
+        const lines = pendingLine.split('\n')
+        pendingLine = lines.pop() ?? ''
+        lines.forEach(applyTextLine)
+        if (done) break
+      }
+
+      applyTextLine(pendingLine)
       if (!assistantText.trim()) throw new Error('empty')
     } catch {
       setMessages((c) => c.slice(0, -2))
