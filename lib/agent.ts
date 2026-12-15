@@ -1,5 +1,5 @@
 // lib/agent.ts
-import { google } from '@ai-sdk/google';
+import { createGoogle } from '@ai-sdk/google';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 
@@ -76,13 +76,63 @@ export const tools = {
   calculator: tool({
     description: 'Matematiksel hesaplama yapar. Kullanıcı sayısal işlem sorduğunda çağır.',
     inputSchema: z.object({
-      expression: z.string().describe('Matematik ifadesi, örn: "150 * 0.18"')
+      expression: z.string().max(100).describe('Matematik ifadesi, örn: "150 * 0.18"')
     }),
     execute: async ({ expression }) => {
+      const tokens = expression.match(/\d+(?:\.\d+)?|[()+\-*/]/g) ?? [];
+      if (tokens.length === 0 || tokens.length > 100 || tokens.join('') !== expression.replace(/\s/g, '')) {
+        return { error: 'Geçersiz matematik ifadesi' };
+      }
+
+      let position = 0;
+      const parsePrimary = (): number => {
+        const token = tokens[position++];
+        if (token === '(') {
+          const value = parseExpression();
+          if (tokens[position++] !== ')') throw new Error('Invalid expression');
+          return value;
+        }
+        if (token === undefined || !/^\d+(?:\.\d+)?$/.test(token)) {
+          throw new Error('Invalid expression');
+        }
+        return Number(token);
+      };
+      const parseUnary = (): number => {
+        if (tokens[position] === '+') {
+          position++;
+          return parseUnary();
+        }
+        if (tokens[position] === '-') {
+          position++;
+          return -parseUnary();
+        }
+        return parsePrimary();
+      };
+      const parseTerm = (): number => {
+        let value = parseUnary();
+        while (tokens[position] === '*' || tokens[position] === '/') {
+          const operator = tokens[position++];
+          const right = parseUnary();
+          value = operator === '*' ? value * right : value / right;
+        }
+        return value;
+      };
+      const parseExpression = (): number => {
+        let value = parseTerm();
+        while (tokens[position] === '+' || tokens[position] === '-') {
+          const operator = tokens[position++];
+          const right = parseTerm();
+          value = operator === '+' ? value + right : value - right;
+        }
+        return value;
+      };
+
       try {
-        const safe = expression.replace(/[^0-9+\-*/(). ]/g, '');
-        const result = Function(`"use strict"; return (${safe})`)();
-        return { expression: safe, result };
+        const result = parseExpression();
+        if (position !== tokens.length || !Number.isFinite(result)) {
+          return { error: 'Geçersiz matematik ifadesi' };
+        }
+        return { expression, result };
       } catch {
         return { error: 'Geçersiz matematik ifadesi' };
       }
@@ -90,8 +140,12 @@ export const tools = {
   })
 };
 
+const googleProvider = createGoogle({
+  apiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY
+});
+
 export const agent = {
-  model: google('gemini-flash-lite-latest'),
+  model: googleProvider('gemini-flash-lite-latest'),
   system: `Sen Qperl platformunun AI asistanısın. Qperl, kullanıcıların farklı Gemini modelleriyle konuşabildiği bir AI playground.
 
 DAVRANIŞIN:
@@ -107,7 +161,6 @@ KURALLAR:
 - Model önerirken nedenini 1 cümleyle açıkla
 - Uydurma, bilmiyorsan söyle
 - Cevaplarını gereksiz uzatma, 3-4 cümleyi geçme`,
-
   tools,
   stopWhen: stepCountIs(5)
 };
